@@ -427,7 +427,6 @@
     import { GCodeLoader } from 'three/addons/loaders/GCodeLoader.js';
     import { STLExporter } from 'three/addons/exporters/STLExporter.js';
     import { OBJExporter } from 'three/addons/exporters/OBJExporter.js';
-    import * as BufferGeometryUtils from 'three/addons/utils/BufferGeometryUtils.js';
     import { Brush, Evaluator, SUBTRACTION, ADDITION } from 'three-bvh-csg';
 
     THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
@@ -566,23 +565,782 @@
         document.getElementById('sl-speed').value = cfg.speed;
       }
 
-      // Анализ нависаний и построение 3D-превью поддержек (Столбчатые или Зигзаг)
-      clearSupportsPreview() {
-        while (this.supportPreviewGroup.children.length > 0) {
-          this.supportPreviewGroup.remove(this.supportPreviewGroup.children[0]);
+      showToast(message) {
+        const toast = document.getElementById('toast');
+        toast.textContent = message;
+        toast.style.display = 'block';
+        clearTimeout(this.toastTimer);
+        this.toastTimer = setTimeout(() => { toast.style.display = 'none'; }, 2200);
+      }
+
+      addPrimitive(type) {
+        const geometries = {
+          box: new THREE.BoxGeometry(30, 30, 30),
+          enclosure: new THREE.BoxGeometry(60, 40, 25),
+          bracket: new THREE.BoxGeometry(40, 8, 40),
+          cylinder: new THREE.CylinderGeometry(15, 15, 30, 32),
+          tube: new THREE.CylinderGeometry(15, 15, 30, 32, 1, true),
+          sphere: new THREE.SphereGeometry(18, 32, 20),
+          cone: new THREE.ConeGeometry(18, 35, 32),
+          torus: new THREE.TorusGeometry(16, 5, 12, 32)
+        };
+        const geometry = geometries[type];
+        if (!geometry) {
+          this.showToast('Неизвестный тип детали');
+          return;
+        }
+        if (type === 'cylinder' || type === 'tube' || type === 'cone') {
+          geometry.rotateX(Math.PI / 2);
+        }
+        geometry.computeBoundingBox();
+        const material = new THREE.MeshStandardMaterial({
+          color: 0x78909c, roughness: 0.62, metalness: 0.12
+        });
+        const mesh = new THREE.Mesh(geometry, material);
+        mesh.userData.kind = type;
+        mesh.userData.baseSize = geometry.boundingBox.getSize(new THREE.Vector3());
+        mesh.position.z = mesh.userData.baseSize.z / 2;
+        this.addObject(mesh);
+      }
+
+      addObject(mesh) {
+        this.objects.push(mesh);
+        this.scene.add(mesh);
+        this.selectObject(mesh);
+        this.updateStats();
+      }
+
+      selectObject(object) {
+        this.selected = object;
+        this.boxHelper.visible = Boolean(object);
+        if (object) {
+          this.boxHelper.setFromObject(object);
+          this.updateTransformUI();
+        }
+        document.getElementById('stat-name').textContent =
+          object ? (object.userData.kind || 'Деталь') : 'Нет';
+      }
+
+      updateStats() {
+        document.getElementById('stat-count').textContent = this.objects.length;
+        document.getElementById('stat-name').textContent =
+          this.selected ? (this.selected.userData.kind || 'Деталь') : 'Нет';
+      }
+
+      updateTransformUI() {
+        if (!this.selected) return;
+        const object = this.selected;
+        const base = object.userData.baseSize || new THREE.Vector3(1, 1, 1);
+        const axes = ['x', 'y', 'z'];
+        const bounds = new THREE.Box3().setFromObject(object);
+        const size = bounds.getSize(new THREE.Vector3());
+        axes.forEach((axis, index) => {
+          const dimension = Math.max(0.1, size.getComponent(index));
+          const position = object.position[axis];
+          ['slide', 'num'].forEach(prefix => {
+            const sizeInput = document.getElementById(`${prefix}-s${axis}`);
+            const posInput = document.getElementById(`${prefix}-p${axis}`);
+            sizeInput.value = dimension.toFixed(1);
+            posInput.value = position.toFixed(1);
+          });
+        });
+      }
+
+      TransformFromUI(kind, axis, value) {
+        if (!this.selected) return;
+        const numericValue = Number(value);
+        if (!Number.isFinite(numericValue)) return;
+        const index = { x: 0, y: 1, z: 2 }[axis];
+        if (kind === 'pos') {
+          this.selected.position[axis] = numericValue;
+        } else if (kind === 'size') {
+          const base = this.selected.userData.baseSize;
+          if (!base || base.getComponent(index) <= 0) return;
+          this.selected.scale[axis] = numericValue / base.getComponent(index);
+        }
+        this.selected.updateMatrixWorld(true);
+        this.boxHelper.update();
+        document.getElementById(`slide-${kind === 'size' ? 's' : 'p'}${axis}`).value = numericValue;
+        document.getElementById(`num-${kind === 'size' ? 's' : 'p'}${axis}`).value = numericValue;
+      }
+
+      rotateSelected(axis, degrees) {
+        if (!this.selected) return this.showToast('Сначала выберите деталь');
+        this.selected.rotation[axis] += THREE.MathUtils.degToRad(degrees);
+        this.boxHelper.update();
+        this.updateTransformUI();
+      }
+
+      resetCamera() {
+        this.camera.position.set(0, -230, 170);
+        this.controls.target.set(0, 0, 15);
+        this.controls.update();
+      }
+
+      switchTab(index) {
+        document.querySelectorAll('.tabs-scroll .tab').forEach((tab, i) =>
+          tab.classList.toggle('active', i === index));
+        document.querySelectorAll('.tab-content').forEach((panel, i) =>
+          panel.classList.toggle('active', i === index));
+      }
+
+      toggleDock() {
+        const dock = document.getElementById('bottom-dock');
+        dock.classList.toggle('dock-Minimized');
+        document.getElementById('dock-btn').textContent =
+          dock.classList.contains('dock-Minimized') ? '▲' : '▼';
+      }
+
+      setRenderMode(mode) {
+        this.renderMode = mode;
+        document.getElementById('btn-solid').classList.toggle('btn-active', mode === 'solid');
+        document.getElementById('btn-wire').classList.toggle('btn-active', mode === 'wire');
+        document.getElementById('btn-overhang').classList.toggle('btn-active', mode === 'overhang');
+        this.objects.forEach(object => {
+          object.material.wireframe = mode === 'wire';
+          object.material.color.set(mode === 'overhang' ? 0xffab40 : 0x78909c);
+        });
+        if (mode === 'overhang') this.showToast('Подсветка нависаний пока недоступна');
+      }
+
+      toggleCaliper() {
+        this.caliperActive = !this.caliperActive;
+        this.measurePoints = [];
+        document.getElementById('caliper-info').style.display =
+          this.caliperActive ? 'block' : 'none';
+        document.getElementById('btn-caliper').classList.toggle('btn-active', this.caliperActive);
+      }
+
+      handleCaliperClick(point) {
+        this.measurePoints.push(point.clone());
+        if (this.measurePoints.length === 2) {
+          const distance = this.measurePoints[0].distanceTo(this.measurePoints[1]);
+          this.showToast(`Расстояние: ${distance.toFixed(2)} мм`);
+          this.measurePoints = [];
         }
       }
 
-      findOverhangColumns(solids, step = 6) {
-        const columns = [];
-        const raycaster = new THREE.Raycaster();
-        const down = new THREE.Vector3(0, 0, -1);
+      duplicateSelected() {
+        if (!this.selected) return this.showToast('Сначала выберите деталь');
+        const copy = this.selected.clone();
+        copy.geometry = this.selected.geometry.clone();
+        copy.material = this.selected.material.clone();
+        copy.userData = { ...this.selected.userData };
+        copy.position.x += 10;
+        this.addObject(copy);
+      }
 
-        // Объединяем бокс всех твердых объектов
-        const totalBox = new THREE.Box3();
-        solids.forEach(s => totalBox.expandByObject(s));
+      deleteSelected() {
+        if (!this.selected) return this.showToast('Сначала выберите деталь');
+        this.scene.remove(this.selected);
+        this.objects = this.objects.filter(object => object !== this.selected);
+        this.selected.geometry.dispose();
+        this.selected.material.dispose();
+        this.selected = null;
+        this.boxHelper.visible = false;
+        this.updateStats();
+      }
 
-        for (let x = totalBox.min.x + 2; x <= totalBox.max.x - 2; x += step) {
-          for (let y = totalBox.min.y + 2; y <= totalBox.max.y - 2; y += step) {
-            // Пускаем луч сверху вниз
-            raycaster.set(new THREE
+      clearAll() {
+        this.clearGCodePreview();
+        this.clearSupportsPreview();
+        this.objects.slice().forEach(object => {
+          this.scene.remove(object);
+          object.geometry.dispose();
+          object.material.dispose();
+        });
+        this.objects = [];
+        this.selected = null;
+        this.boxHelper.visible = false;
+        this.updateStats();
+      }
+
+      centerSelected() {
+        if (!this.selected) return this.showToast('Сначала выберите деталь');
+        this.selected.position.x = 0;
+        this.selected.position.y = 0;
+        this.boxHelper.update();
+        this.updateTransformUI();
+      }
+
+      layFlat() {
+        if (!this.selected) return this.showToast('Сначала выберите деталь');
+        const bounds = new THREE.Box3().setFromObject(this.selected);
+        this.selected.position.z -= bounds.min.z;
+        this.boxHelper.update();
+        this.updateTransformUI();
+      }
+
+      toggleHoleMode() {
+        if (!this.selected) return this.showToast('Сначала выберите деталь');
+        this.selected.userData.isCutter = !this.selected.userData.isCutter;
+        document.getElementById('btn-hole').classList.toggle(
+          'btn-active', this.selected.userData.isCutter);
+        this.showToast(this.selected.userData.isCutter ? 'Деталь отмечена как фреза' : 'Режим фрезы выключен');
+      }
+
+      addElectronicsCutout(type) {
+        const presets = {
+          usb_c: [10, 5, 5], usb_a: [14, 7, 6], dc_jack: [8, 8, 8],
+          kcd1: [20, 13, 10], oled: [28, 15, 4], vents: [24, 3, 8]
+        };
+        const [x, y, z] = presets[type] || [10, 10, 10];
+        this.addBoxTool(type, x, y, z, true);
+      }
+
+      addFastener(type) {
+        const size = Number((type.match(/m([345])/) || [0, 3])[1]);
+        const radius = size * 0.6 + 1;
+        const isNut = type.endsWith('_nut');
+        const geometry = isNut
+          ? new THREE.CylinderGeometry(radius + 1, radius + 1, size * 2, 6)
+          : new THREE.CylinderGeometry(radius, radius, 10, 24);
+        geometry.rotateX(Math.PI / 2);
+        geometry.computeBoundingBox();
+        const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
+          color: 0xffab40, wireframe: true
+        }));
+        mesh.userData.kind = type;
+        mesh.userData.isCutter = true;
+        mesh.userData.baseSize = geometry.boundingBox
+          ? geometry.boundingBox.getSize(new THREE.Vector3())
+          : new THREE.Vector3(radius * 2, isNut ? size * 2 : 10, radius * 2);
+        mesh.position.z = mesh.userData.baseSize.z / 2;
+        this.addObject(mesh);
+      }
+
+      addBoxTool(type, x, y, z, isCutter) {
+        const geometry = new THREE.BoxGeometry(x, y, z);
+        const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
+          color: isCutter ? 0x29b6f6 : 0x78909c,
+          transparent: true, opacity: isCutter ? 0.65 : 1,
+          wireframe: isCutter
+        }));
+        mesh.userData.kind = type;
+        mesh.userData.isCutter = isCutter;
+        mesh.userData.baseSize = new THREE.Vector3(x, y, z);
+        mesh.position.z = z / 2;
+        this.addObject(mesh);
+      }
+
+      applyBooleanAndMerge() {
+        const solids = this.objects.filter(object => !object.userData.isCutter);
+        const cutters = this.objects.filter(object => object.userData.isCutter);
+        if (!solids.length) return this.showToast('Добавьте хотя бы одну деталь');
+        if (solids.length === 1 && cutters.length === 0) {
+          return this.showToast('Добавьте фрезу или вторую деталь для объединения');
+        }
+
+        try {
+          const evaluator = new Evaluator();
+          evaluator.useGroups = false;
+          const makeBrush = object => {
+            object.updateMatrixWorld(true);
+            const geometry = object.geometry.clone().applyMatrix4(object.matrixWorld);
+            geometry.computeVertexNormals();
+            const brush = new Brush(geometry, object.material);
+            brush.updateMatrixWorld(true);
+            return brush;
+          };
+
+          let result = makeBrush(solids[0]);
+          for (const solid of solids.slice(1)) {
+            const next = makeBrush(solid);
+            const merged = evaluator.evaluate(result, next, ADDITION);
+            result.geometry.dispose();
+            next.geometry.dispose();
+            result = merged;
+          }
+          for (const cutter of cutters) {
+            const next = makeBrush(cutter);
+            const cut = evaluator.evaluate(result, next, SUBTRACTION);
+            result.geometry.dispose();
+            next.geometry.dispose();
+            result = cut;
+          }
+
+          result.geometry.computeVertexNormals();
+          result.geometry.computeBoundingBox();
+          const merged = new THREE.Mesh(result.geometry, solids[0].material.clone());
+          merged.userData.kind = 'Результат CSG';
+          merged.userData.baseSize = result.geometry.boundingBox.getSize(new THREE.Vector3());
+          this.clearSupportsPreview();
+          this.objects.slice().forEach(object => {
+            this.scene.remove(object);
+            object.geometry.dispose();
+            if (Array.isArray(object.material)) object.material.forEach(material => material.dispose());
+            else object.material.dispose();
+          });
+          this.objects = [];
+          this.selected = null;
+          this.boxHelper.visible = false;
+          this.addObject(merged);
+          this.showToast('Булева операция выполнена');
+        } catch (error) {
+          console.error('Ошибка булевой операции:', error);
+          this.showToast('Не удалось выполнить операцию. Проверьте пересечение моделей.');
+        }
+      }
+
+      previewSupports() {
+        this.clearSupportsPreview();
+        const supportType = document.getElementById('sl-support').value;
+        if (supportType === 'none') return this.showToast('Поддержки выключены');
+
+        const cellSize = supportType === 'zigzag' ? 6 : 4;
+        const locations = new Map();
+        const a = new THREE.Vector3();
+        const b = new THREE.Vector3();
+        const c = new THREE.Vector3();
+        const ab = new THREE.Vector3();
+        const ac = new THREE.Vector3();
+        const normal = new THREE.Vector3();
+        const centroid = new THREE.Vector3();
+
+        this.objects.filter(object => !object.userData.isCutter).forEach(object => {
+          object.updateMatrixWorld(true);
+          const position = object.geometry.getAttribute('position');
+          const index = object.geometry.index;
+          const triangleCount = index ? index.count / 3 : position.count / 3;
+          for (let triangle = 0; triangle < triangleCount; triangle++) {
+            const ia = index ? index.getX(triangle * 3) : triangle * 3;
+            const ib = index ? index.getX(triangle * 3 + 1) : triangle * 3 + 1;
+            const ic = index ? index.getX(triangle * 3 + 2) : triangle * 3 + 2;
+            a.fromBufferAttribute(position, ia).applyMatrix4(object.matrixWorld);
+            b.fromBufferAttribute(position, ib).applyMatrix4(object.matrixWorld);
+            c.fromBufferAttribute(position, ic).applyMatrix4(object.matrixWorld);
+            ab.subVectors(b, a);
+            ac.subVectors(c, a);
+            normal.crossVectors(ab, ac).normalize();
+            if (normal.z >= -0.5) continue;
+
+            centroid.copy(a).add(b).add(c).multiplyScalar(1 / 3);
+            if (centroid.z <= 1) continue;
+            const key = `${Math.round(centroid.x / cellSize)}:${Math.round(centroid.y / cellSize)}`;
+            const previous = locations.get(key);
+            if (!previous || centroid.z > previous.z) locations.set(key, centroid.clone());
+          }
+        });
+
+        const material = new THREE.MeshStandardMaterial({
+          color: 0xffab40, transparent: true, opacity: 0.55
+        });
+        for (const point of locations.values()) {
+          const height = point.z;
+          const support = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.7, 0.7, height, 6),
+            material
+          );
+          support.rotation.x = Math.PI / 2;
+          support.position.set(point.x, point.y, height / 2);
+          this.supportPreviewGroup.add(support);
+        }
+        this.showToast(`${locations.size} опорных колонн`);
+      }
+
+      clearSupportsPreview() {
+        this.supportPreviewGroup.children.forEach(support => support.geometry.dispose());
+        const material = this.supportPreviewGroup.children[0]?.material;
+        if (material) material.dispose();
+        this.supportPreviewGroup.clear();
+      }
+
+      getSlicerTriangles() {
+        const meshes = this.objects.filter(object => !object.userData.isCutter);
+        if (document.getElementById('sl-support').value !== 'none') {
+          meshes.push(...this.supportPreviewGroup.children);
+        }
+        if (!meshes.length) return { triangles: [], minZ: 0, maxZ: 0, minX: 0, maxX: 0, minY: 0, maxY: 0 };
+
+        const triangles = [];
+        const a = new THREE.Vector3();
+        const b = new THREE.Vector3();
+        const c = new THREE.Vector3();
+        let minZ = Infinity;
+        let maxZ = -Infinity;
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+
+        meshes.forEach(object => {
+          object.updateMatrixWorld(true);
+          const position = object.geometry.getAttribute('position');
+          const index = object.geometry.index;
+          const triangleCount = index ? index.count / 3 : position.count / 3;
+          for (let triangle = 0; triangle < triangleCount; triangle++) {
+            const ia = index ? index.getX(triangle * 3) : triangle * 3;
+            const ib = index ? index.getX(triangle * 3 + 1) : triangle * 3 + 1;
+            const ic = index ? index.getX(triangle * 3 + 2) : triangle * 3 + 2;
+            a.fromBufferAttribute(position, ia).applyMatrix4(object.matrixWorld);
+            b.fromBufferAttribute(position, ib).applyMatrix4(object.matrixWorld);
+            c.fromBufferAttribute(position, ic).applyMatrix4(object.matrixWorld);
+            const low = Math.min(a.z, b.z, c.z);
+            const high = Math.max(a.z, b.z, c.z);
+            minZ = Math.min(minZ, low);
+            maxZ = Math.max(maxZ, high);
+            minX = Math.min(minX, a.x, b.x, c.x);
+            maxX = Math.max(maxX, a.x, b.x, c.x);
+            minY = Math.min(minY, a.y, b.y, c.y);
+            maxY = Math.max(maxY, a.y, b.y, c.y);
+            triangles.push({
+              ax: a.x, ay: a.y, az: a.z,
+              bx: b.x, by: b.y, bz: b.z,
+              cx: c.x, cy: c.y, cz: c.z,
+              minZ: low, maxZ: high
+            });
+          }
+        });
+        return { triangles, minZ, maxZ, minX, maxX, minY, maxY };
+      }
+
+      intersectLayer(triangles, z) {
+        const segments = [];
+        const intersectEdge = (ax, ay, az, bx, by, bz) => {
+          if (!((az <= z && bz > z) || (bz <= z && az > z))) return null;
+          const amount = (z - az) / (bz - az);
+          return [ax + (bx - ax) * amount, ay + (by - ay) * amount];
+        };
+        for (const triangle of triangles) {
+          const points = [
+            intersectEdge(triangle.ax, triangle.ay, triangle.az, triangle.bx, triangle.by, triangle.bz),
+            intersectEdge(triangle.bx, triangle.by, triangle.bz, triangle.cx, triangle.cy, triangle.cz),
+            intersectEdge(triangle.cx, triangle.cy, triangle.cz, triangle.ax, triangle.ay, triangle.az)
+          ].filter(Boolean);
+          if (points.length === 2) segments.push(points);
+        }
+
+        const keyFor = point => `${Math.round(point[0] * 100)},${Math.round(point[1] * 100)}`;
+        const connected = new Map();
+        segments.forEach((segment, index) => {
+          for (const endpoint of [0, 1]) {
+            const key = keyFor(segment[endpoint]);
+            if (!connected.has(key)) connected.set(key, []);
+            connected.get(key).push({ index, endpoint });
+          }
+        });
+
+        const used = new Uint8Array(segments.length);
+        const loops = [];
+        for (let index = 0; index < segments.length; index++) {
+          if (used[index]) continue;
+          used[index] = 1;
+          const loop = [segments[index][0], segments[index][1]];
+          const startKey = keyFor(loop[0]);
+          let currentKey = keyFor(loop[1]);
+          let guard = segments.length;
+          while (currentKey !== startKey && guard-- > 0) {
+            const next = (connected.get(currentKey) || []).find(edge => !used[edge.index]);
+            if (!next) break;
+            used[next.index] = 1;
+            const point = segments[next.index][1 - next.endpoint];
+            loop.push(point);
+            currentKey = keyFor(point);
+          }
+          if (currentKey === startKey && loop.length >= 4) {
+            loop.pop();
+            loops.push(loop);
+          }
+        }
+        return loops;
+      }
+
+      getInfillPaths(loops, spacing, vertical) {
+        const rotate = point => vertical ? [point[1], -point[0]] : point;
+        const unrotate = point => vertical ? [-point[1], point[0]] : point;
+        const projected = loops.map(loop => loop.map(rotate));
+        let minY = Infinity;
+        let maxY = -Infinity;
+        projected.forEach(loop => loop.forEach(point => {
+          minY = Math.min(minY, point[1]);
+          maxY = Math.max(maxY, point[1]);
+        }));
+        const paths = [];
+        for (let y = minY + spacing / 2; y < maxY; y += spacing) {
+          const intersections = [];
+          projected.forEach(loop => {
+            for (let index = 0; index < loop.length; index++) {
+              const a = loop[index];
+              const b = loop[(index + 1) % loop.length];
+              if ((a[1] <= y && b[1] > y) || (b[1] <= y && a[1] > y)) {
+                intersections.push(a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]));
+              }
+            }
+          });
+          intersections.sort((a, b) => a - b);
+          for (let index = 0; index + 1 < intersections.length; index += 2) {
+            const start = intersections[index] + 0.15;
+            const end = intersections[index + 1] - 0.15;
+            if (end - start < 0.4) continue;
+            paths.push([unrotate([start, y]), unrotate([end, y])]);
+          }
+        }
+        return paths;
+      }
+
+      async sliceToGCode() {
+        if (this.isSlicing) return;
+        this.clearGCodePreview();
+        if (document.getElementById('sl-support').value !== 'none' &&
+            this.supportPreviewGroup.children.length === 0) {
+          this.previewSupports();
+        }
+        const geometry = this.getSlicerTriangles();
+        if (!geometry.triangles.length) return this.showToast('Добавьте модель перед нарезкой');
+
+        const layerHeight = Number(document.getElementById('sl-layer').value);
+        const infill = Number(document.getElementById('sl-infill').value) / 100;
+        const speed = Number(document.getElementById('sl-speed').value);
+        const nozzle = Number(document.getElementById('sl-nozzle').value);
+        const bed = Number(document.getElementById('sl-bed').value);
+        if (![layerHeight, speed, nozzle, bed].every(Number.isFinite) ||
+            layerHeight <= 0 || speed <= 0 || nozzle <= 0 || bed < 0) {
+          return this.showToast('Проверьте параметры температуры, скорости и слоя');
+        }
+
+        const zOffset = -geometry.minZ;
+        geometry.triangles.forEach(triangle => {
+          triangle.az += zOffset;
+          triangle.bz += zOffset;
+          triangle.cz += zOffset;
+          triangle.minZ += zOffset;
+          triangle.maxZ += zOffset;
+        });
+        const bounds = {
+          minX: geometry.minX + 110,
+          maxX: geometry.maxX + 110,
+          minY: geometry.minY + 110,
+          maxY: geometry.maxY + 110,
+          maxZ: geometry.maxZ + zOffset
+        };
+        if (bounds.minX < 0 || bounds.maxX > 220 || bounds.minY < 0 || bounds.maxY > 220 || bounds.maxZ > 250) {
+          return this.showToast('Модель выходит за рабочую область Ender-3 (220×220×250 мм)');
+        }
+
+        const layerCount = Math.ceil((bounds.maxZ - 1e-5) / layerHeight);
+        if (!layerCount || layerCount > 1600) return this.showToast('Недопустимая высота модели');
+        const triangles = geometry.triangles.sort((a, b) => a.minZ - b.minZ);
+        const active = [];
+        let nextTriangle = 0;
+        let filamentE = 0;
+        let printedLength = 0;
+        let printSeconds = 0;
+        let currentPosition = null;
+        const filamentArea = Math.PI * Math.pow(1.75 / 2, 2);
+        const extrusionPerMm = layerHeight * 0.4 / filamentArea * 1.05;
+        const retract = ENDER_PROFILES[this.currentProfile]?.retract ?? 5;
+        const toMachineX = x => x + 110;
+        const toMachineY = y => y + 110;
+        const lines = [
+          '; Print CAD Pro - Ender-3',
+          `; Layer height: ${layerHeight} mm, infill: ${Math.round(infill * 100)}%`,
+          `M140 S${bed}`, `M104 S${nozzle}`, 'G28', `M190 S${bed}`, `M109 S${nozzle}`,
+          'G90', 'M82', 'G92 E0', 'G1 Z5 F3000', 'G1 X0 Y0 F6000'
+        ];
+
+        const emitPath = (path, z, closed) => {
+          if (path.length < 2) return;
+          const first = path[0];
+          if (currentPosition) {
+            filamentE = Math.max(0, filamentE - retract);
+            lines.push(`G1 E${filamentE.toFixed(3)} F2400`);
+            lines.push(`G0 X${toMachineX(first[0]).toFixed(3)} Y${toMachineY(first[1]).toFixed(3)} Z${z.toFixed(3)} F9000`);
+            filamentE += retract;
+            lines.push(`G1 E${filamentE.toFixed(3)} F2400`);
+            printSeconds += 2;
+          } else {
+            lines.push(`G0 X${toMachineX(first[0]).toFixed(3)} Y${toMachineY(first[1]).toFixed(3)} Z${z.toFixed(3)} F6000`);
+          }
+          currentPosition = first;
+          const count = closed ? path.length + 1 : path.length;
+          for (let index = 1; index < count; index++) {
+            const point = path[index % path.length];
+            const length = Math.hypot(point[0] - currentPosition[0], point[1] - currentPosition[1]);
+            if (length < 0.01) continue;
+            filamentE += length * extrusionPerMm;
+            printedLength += length;
+            printSeconds += length / (speed * 1000 / 60);
+            lines.push(`G1 X${toMachineX(point[0]).toFixed(3)} Y${toMachineY(point[1]).toFixed(3)} Z${z.toFixed(3)} E${filamentE.toFixed(4)} F${Math.round(speed * 60)}`);
+            currentPosition = point;
+          }
+        };
+
+        this.isSlicing = true;
+        this.showToast('Нарезка модели...');
+        try {
+          for (let layer = 0; layer < layerCount; layer++) {
+            const planeZ = layer * layerHeight + layerHeight / 2;
+            while (nextTriangle < triangles.length && triangles[nextTriangle].minZ <= planeZ) {
+              active.push(triangles[nextTriangle++]);
+            }
+            for (let index = active.length - 1; index >= 0; index--) {
+              if (active[index].maxZ < planeZ) active.splice(index, 1);
+            }
+            const loops = this.intersectLayer(active, planeZ);
+            const printZ = (layer + 1) * layerHeight;
+            lines.push(`;LAYER:${layer}`, `G1 Z${printZ.toFixed(3)} F3000`);
+            if (layer === 0) lines.push('M106 S0');
+            else if (layer === 2) lines.push(`M106 S${ENDER_PROFILES[this.currentProfile]?.fan ?? 255}`);
+            loops.forEach(loop => emitPath(loop, printZ, true));
+            const solidSkin = layer < 3 || layer >= layerCount - 3;
+            const layerInfill = solidSkin ? 1 : infill;
+            if (layerInfill > 0 && loops.length) {
+              const spacing = Math.max(0.4, 0.4 / layerInfill);
+              this.getInfillPaths(loops, spacing, layer % 2 === 1)
+                .forEach(path => emitPath(path, printZ, false));
+            }
+            if (layer % 20 === 19) {
+              document.getElementById('toast').textContent =
+                `Нарезка модели: ${Math.round((layer + 1) / layerCount * 100)}%`;
+              await new Promise(resolve => setTimeout(resolve, 0));
+            }
+          }
+          if (printedLength < 1) throw new Error('Model has no closed printable contours');
+          lines.push('G1 E-2 F2400', 'G1 Z250 F3000', 'G1 X0 Y220 F6000', 'M104 S0', 'M140 S0', 'M107', 'M84');
+          this.lastGeneratedGCode = lines.join('\n');
+          const grams = filamentE * filamentArea * (ENDER_PROFILES[this.currentProfile]?.density ?? 1.24) / 1000;
+          document.getElementById('res-layers').textContent = layerCount;
+          document.getElementById('res-time').textContent =
+            `${Math.max(1, Math.round(printSeconds / 60))} мин`;
+          document.getElementById('res-filament').textContent =
+            `${grams.toFixed(1)} г (${(filamentE / 1000).toFixed(2)} м)`;
+          document.getElementById('slicer-result-box').style.display = 'block';
+          this.gcodeObject = new GCodeLoader().parse(this.lastGeneratedGCode);
+          this.gcodeObject.position.set(-110, -110, 0);
+          this.previewVisibility = this.objects.map(object => object.visible);
+          this.supportPreviewVisible = this.supportPreviewGroup.visible;
+          this.objects.forEach(object => { object.visible = false; });
+          this.supportPreviewGroup.visible = false;
+          this.scene.add(this.gcodeObject);
+          this.showToast(`G-Code готов: ${layerCount} слоёв`);
+        } catch (error) {
+          console.error('Ошибка нарезки модели:', error);
+          this.lastGeneratedGCode = '';
+          this.showToast('Не удалось нарезать модель. Проверьте целостность сетки.');
+        } finally {
+          this.isSlicing = false;
+        }
+      }
+
+      exportGCode(action) {
+        if (!this.lastGeneratedGCode) {
+          return this.showToast('Сначала нарежьте модель');
+        }
+        const filename = `${document.getElementById('export-filename').value || 'ender3_part'}.gcode`;
+        this.downloadFile(this.lastGeneratedGCode, filename, 'text/plain');
+        if (action === 'share') this.showToast('Файл G-Code сохранён — его можно отправить через меню файлов');
+      }
+
+      clearGCodePreview() {
+        if (this.gcodeObject) {
+          this.scene.remove(this.gcodeObject);
+          this.gcodeObject.traverse(object => {
+            if (object.geometry) object.geometry.dispose();
+            if (object.material) {
+              if (Array.isArray(object.material)) object.material.forEach(material => material.dispose());
+              else object.material.dispose();
+            }
+          });
+          this.gcodeObject = null;
+        }
+        if (this.previewVisibility) {
+          this.objects.forEach((object, index) => {
+            object.visible = this.previewVisibility[index] ?? true;
+          });
+          this.previewVisibility = null;
+        }
+        if (this.supportPreviewVisible !== undefined) {
+          this.supportPreviewGroup.visible = this.supportPreviewVisible;
+          this.supportPreviewVisible = undefined;
+        }
+      }
+
+      searchOnline(site) {
+        const query = encodeURIComponent(document.getElementById('online-query').value.trim());
+        const urls = {
+          printables: `https://www.printables.com/search/models?q=${query}`,
+          thingiverse: `https://www.thingiverse.com/search?q=${query}`,
+          makerworld: `https://makerworld.com/en/search/models?keyword=${query}`,
+          thangs: `https://thangs.com/search/${query}`,
+          grabcad: `https://grabcad.com/library?query=${query}`
+        };
+        if (!urls[site]) return this.showToast('Неизвестный каталог моделей');
+        window.open(urls[site], '_blank', 'noopener');
+      }
+
+      loadCloudSample(type) {
+        this.addPrimitive(type === 'bridge_test' ? 'torus' : 'box');
+        this.showToast('Добавлена тестовая заготовка — настройте её под печать');
+      }
+
+      async loadFile(file) {
+        try {
+          const extension = file.name.split('.').pop().toLowerCase();
+          const data = await file.arrayBuffer();
+          let object;
+          if (extension === 'stl') {
+            const geometry = new STLLoader().parse(data);
+            object = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ color: 0x78909c }));
+          } else if (extension === 'obj') {
+            object = new OBJLoader().parse(new TextDecoder().decode(data));
+          } else if (extension === '3mf') {
+            object = new ThreeMFLoader().parse(data);
+          } else {
+            return this.showToast('Открытие G-Code пока недоступно');
+          }
+          object.traverse(child => {
+            if (child.isMesh) {
+              child.material = new THREE.MeshStandardMaterial({ color: 0x78909c });
+              child.geometry.computeBoundingBox();
+              child.userData.baseSize = child.geometry.boundingBox.getSize(new THREE.Vector3());
+              child.userData.kind = file.name;
+              this.addObject(child);
+            }
+          });
+        } catch (error) {
+          console.error('Не удалось открыть модель:', error);
+          this.showToast('Не удалось открыть файл модели');
+        }
+      }
+
+      exportScene(format) {
+        const exportScene = new THREE.Scene();
+        this.objects.filter(object => !object.userData.isCutter).forEach(object =>
+          exportScene.add(object.clone()));
+        if (format === 'stl') return new STLExporter().parse(exportScene, { binary: true });
+        return new OBJExporter().parse(exportScene);
+      }
+
+      downloadFile(data, filename, mimeType) {
+        const blob = data instanceof Blob ? data : new Blob([data], { type: mimeType });
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = filename;
+        link.click();
+        URL.revokeObjectURL(link.href);
+      }
+
+      async exportNative(format, action) {
+        if (!this.objects.some(object => !object.userData.isCutter)) {
+          return this.showToast('Добавьте модель перед экспортом');
+        }
+        const filename = `${document.getElementById('export-filename').value || 'model'}.${format}`;
+        const data = this.exportScene(format);
+        if (action === 'save' || action === 'share') {
+          this.downloadFile(data, filename, format === 'stl' ? 'model/stl' : 'text/plain');
+          this.showToast('Файл подготовлен для скачивания');
+        }
+      }
+
+      animate() {
+        requestAnimationFrame(() => this.animate());
+        this.controls.update();
+        if (this.boxHelper.visible && this.selected) this.boxHelper.update();
+        this.renderer.render(this.scene, this.camera);
+      }
+    }
+
+    window.app = new PrintApp();
+  </script>
+</body>
+</html>
